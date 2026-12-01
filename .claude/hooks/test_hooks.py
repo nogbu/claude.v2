@@ -377,6 +377,40 @@ def reviewed(*events):
         if kind == "real review":
             lines.extend(real_entries("foreground-review.jsonl", "PASS"))
             continue
+        if kind.startswith("real ") and kind.split()[1] in ("PASS", "FIX", "ASK"):
+            # "real FIX review" is a foreground review, "real FIX moved review" the wtf review from
+            # 2026-11-20, moved to the background, with its report back as a queued note.
+            name = "moved-review.jsonl" if kind.endswith("moved review") else "foreground-review.jsonl"
+            lines.extend(real_entries(name, kind.split()[1]))
+            continue
+        if kind == "real long post":
+            lines.extend(real_entries("long-post.jsonl", ""))
+            continue
+        if kind in ("status line", "refused long post", "card", "same-moment long post"):
+            tool = "mcp__hearthbot__request_decision" if kind == "card" else "mcp__hearthbot__post_message"
+            args = {"question": "Save it"} if kind == "card" else {"text": "Sending this to the reviewer."} \
+                if kind == "status line" else {"text": LONG}
+            lines.append({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "toolu_%d" % n, "name": tool, "input": args}]}})
+            if kind != "same-moment long post":
+                lines.append({"type": "user", "message": {"content": [
+                    {"type": "tool_result", "tool_use_id": "toolu_%d" % n, "is_error": kind.startswith("refused"),
+                     "content": [{"type": "text", "text": "ok"}]}]}})
+            continue
+        if kind in ("FIX review", "FIX review, report first"):
+            agent = "f%d" % n
+            if kind.endswith("first"):
+                lines.append({"type": "user", "isMeta": True, "origin": {"handback": True, "from": agent},
+                              "message": {"content": "**Verdict:** FIX"}})
+            lines.append({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": "toolu_%d" % n, "name": "Agent",
+                 "input": {"subagent_type": "kernel:reviewer", "prompt": "draft"}}]}})
+            text = "report delivered as a message\nagentId: %s (use SendMessage)" % agent if kind.endswith("first") \
+                else "Verdict: FIX\nagentId: %s" % agent
+            lines.append({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": "toolu_%d" % n,
+                 "content": [{"type": "text", "text": text}]}]}})
+            continue
         if kind == "queued report back":
             # The shape a moved reviewer's report really had in the wait loop rerun (2026-11-19).
             lines.append({"type": "attachment", "attachment": {
@@ -428,6 +462,38 @@ REVIEWS = [
     ("long reply, reviewed by the plugin's helper", LONG, reviewed("nwani", "plugin review"), False),
     ("long reply, reviewed before Nwani's mid-turn message", LONG, reviewed("nwani", "review", "nwani mid-turn"), True),
     ("long reply, reviewed after Nwani's mid-turn message", LONG, reviewed("nwani", "nwani mid-turn", "review"), False),
+]
+
+# A review that found problems needs a recheck before the next long reply (Nwani's Save card 2026-12-01).
+REVIEWS += [
+    ("real record: the wtf reply, posted after a FIX review with no recheck", LONG,
+     reviewed("real FIX moved review"), True),
+    ("real record: the same review passed", LONG, reviewed("real PASS moved review"), False),
+    ("real record: the same review said ASK", LONG, reviewed("real ASK moved review"), False),
+    ("real record: FIX, then a recheck that also found problems, needs no third", LONG,
+     reviewed("real FIX moved review", "real FIX review"), False),
+    ("real record: FIX, a status line, then a recheck", LONG,
+     reviewed("real FIX moved review", "status line", "real PASS review"), False),
+    ("real record: FIX, a status line, no recheck yet", LONG,
+     reviewed("real FIX moved review", "status line"), True),
+    ("real record: FIX, then a long reply refused, still no recheck", LONG,
+     reviewed("real FIX moved review", "refused long post"), True),
+    ("real record: FIX, a long reply went through, next reply", LONG,
+     reviewed("real FIX moved review", "real long post"), False),
+    ("real record: passed, long reply went through, a second draft's review found problems", LONG,
+     reviewed("nwani", "real PASS review", "real long post", "FIX review"), True),
+    ("real record: passed, long reply, second draft FIX, then its recheck", LONG,
+     reviewed("nwani", "real PASS review", "real long post", "FIX review", "real PASS moved review"), False),
+    ("FIX, then a card went through, next reply", LONG, reviewed("real FIX moved review", "card"), False),
+    ("FIX whose report came before its tool result", LONG, reviewed("nwani", "FIX review, report first"), True),
+    ("FIX, a recheck, and a long reply sent at the same moment", LONG,
+     reviewed("real FIX moved review", "real PASS review", "same-moment long post"), False),
+    ("FIX, no recheck, and a long reply sent at the same moment", LONG,
+     reviewed("real FIX moved review", "same-moment long post"), True),
+    ("FIX, then Nwani writes mid-turn, then a fresh review passes", LONG,
+     reviewed("real FIX moved review", "nwani mid-turn", "review"), False),
+    ("short reply after a FIX with no recheck", "Sending this to the reviewer.",
+     reviewed("real FIX moved review"), False),
 ]
 
 # Project Files with one view, for copies of a doc that skip review (my words 2026-11-10).
