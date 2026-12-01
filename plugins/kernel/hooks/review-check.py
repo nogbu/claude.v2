@@ -2,7 +2,8 @@
 """PreToolUse hook on thread replies (CLAUDE.md, Review before answering).
 
 Refuses a reply, edit or widget longer than a short acknowledgment unless the reviewer helper ran and finished
-since Nwani's last message. Text copied unchanged from a doc in Project Files' views folder doesn't count toward
+since Nwani's last message, and, when the first review since then (or since Claude's last long reply or card)
+found problems, until a recheck has come back too (Nwani's Save card 2026-12-01, untested trial). Text copied unchanged from a doc in Project Files' views folder doesn't count toward
 the length, since it was checked when it was written (my words 2026-11-10). Source tags that the unit check asks
 for don't count either.
 """
@@ -29,10 +30,35 @@ def result_text(block):
     return content or ""
 
 
-def reviewed_this_turn(transcript_path):
-    """True once a reviewer's report exists since Nwani's last message. A reviewer that runs in the
-    background returns right away, so it only counts once its report comes back."""
+FIX_VERDICT = re.compile(r"Verdict:?\**:?\s*FIX\b")
+REPLY = {"mcp__hearthbot__reply", "mcp__hearthbot__post_message", "mcp__hearthbot__edit_message",
+         "mcp__hearthbot__post_widget"}
+CARD = {"mcp__hearthbot__ask_decision", "mcp__hearthbot__request_decision"}
+
+
+def review_state(transcript_path):
+    """(whether a reviewer's report exists since Nwani's last message, whether a review that found problems
+    still waits on its recheck). A reviewer that runs in the background returns right away, so it only counts
+    once its report comes back.
+
+    The recheck rule (CLAUDE.md, Review before answering; Nwani's Save card 2026-12-01): when the first report
+    since Nwani's message, or since Claude's last long reply or card went through, came back FIX, a second
+    report has to come back before the next long reply. Any second report counts, whatever its verdict, so a
+    third is never asked for. A short status line doesn't start a new window, so a recheck sent after one still
+    pairs with the review before it."""
     asked, waiting, done = set(), set(), False
+    window = []  # this window's reports, in the order they came back: [agent id, FIX or not]
+    posts = {}  # tool_use id of a long reply or a card, until its result shows it went through
+    early = {}  # agent id -> FIX, for a report note that came before its tool result
+
+    def came_back(agent, text):
+        fix = bool(FIX_VERDICT.search(text or "")) or early.pop(agent, False)
+        for report in window:
+            if agent and report[0] == agent:
+                report[1] = report[1] or fix
+                return
+        window.append([agent, fix])
+
     with open(transcript_path) as f:
         for line in f:
             try:
@@ -47,27 +73,48 @@ def reviewed_this_turn(transcript_path):
             if note.get("type") in ("user", "queued_command") and note.get("isMeta"):
                 # Harness notes, like a helper's report coming back, aren't Nwani's messages.
                 origin = note.get("origin") or {}
-                if origin.get("handback") and (origin.get("senderTaskId") or origin.get("from")) in waiting:
+                sender = origin.get("senderTaskId") or origin.get("from")
+                report = " ".join(str(x) for x in (origin.get("handbackReportText"), origin.get("body"),
+                                                   note.get("prompt"), content) if isinstance(x, str))
+                if origin.get("handback") and sender in waiting:
                     done = True
+                    came_back(sender, report)
+                elif origin.get("handback") and sender:
+                    # A foreground reviewer's report can be written before its tool result.
+                    if any(r[0] == sender for r in window):
+                        came_back(sender, report)
+                    else:
+                        early[sender] = bool(FIX_VERDICT.search(report))
             elif (entry.get("type") == "user" and isinstance(content, str)) or queued_message(entry):
-                asked, waiting, done = set(), set(), False
+                asked, waiting, done, window, posts, early = set(), set(), False, [], {}, {}
             elif entry.get("type") == "assistant" and isinstance(content, list):
                 for block in content:
+                    if block.get("type") != "tool_use":
+                        continue
                     # The repo's own helper is "reviewer"; the plugin's copy is "kernel:reviewer".
                     kind = str((block.get("input") or {}).get("subagent_type") or "")
-                    if block.get("type") == "tool_use" and block.get("name") == "Agent" \
-                            and kind.split(":")[-1] == "reviewer":
+                    name = block.get("name") or ""
+                    if name == "Agent" and kind.split(":")[-1] == "reviewer":
                         asked.add(block.get("id"))
+                    elif name in CARD or (name in REPLY and len(words("\n".join(
+                            part for part, _ in shown({"tool_name": name, "tool_input": block.get("input")})[0])))
+                            > SHORT):
+                        posts[block.get("id")] = True
             elif entry.get("type") == "user" and isinstance(content, list):
                 for block in content:
-                    if block.get("type") == "tool_result" and block.get("tool_use_id") in asked \
-                            and not block.get("is_error"):
+                    if block.get("type") != "tool_result" or block.get("is_error"):
+                        continue
+                    if block.get("tool_use_id") in posts:
+                        window = []
+                    elif block.get("tool_use_id") in asked:
                         text = result_text(block)
+                        agents = AGENT_ID.findall(text)
                         if text.lstrip().startswith("Async agent launched"):
-                            waiting.update(AGENT_ID.findall(text))
+                            waiting.update(agents)
                         else:
                             done = True
-    return done
+                            came_back(agents[0] if agents else None, text)
+    return done, bool(window) and window[0][1] and len(window) < 2
 
 
 def words(text):
@@ -109,7 +156,17 @@ def main():
     text = "\n".join(part for part, _ in shown(hook)[0])
     if len(words(text)) <= SHORT or new_words(text) <= SHORT or not hook.get("transcript_path"):
         return
-    if not reviewed_this_turn(hook["transcript_path"]):
+    done, unchecked = review_state(hook["transcript_path"])
+    if unchecked:
+        print(json.dumps({"hookSpecificOutput": {
+            "hookEventName": "PreToolUse",
+            "permissionDecision": "deny",
+            "permissionDecisionReason": (
+                "The review found problems (verdict FIX), and no recheck has come back since (CLAUDE.md, Review "
+                "before answering). Run a fresh reviewer on the changed draft with the first report's findings "
+                "and wait for its report. Any recheck counts, whatever it finds, so no third check is needed."),
+        }}))
+    elif not done:
         print(json.dumps({"hookSpecificOutput": {
             "hookEventName": "PreToolUse",
             "permissionDecision": "deny",
